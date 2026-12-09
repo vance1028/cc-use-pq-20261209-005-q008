@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodeCapture } from '../../src/capture/reader.js';
 import { sha256 } from '../../src/capture/wire.js';
+import { readElf } from '../../src/elf/image.js';
 
 const driverSource = fileURLToPath(new URL('./probe_driver.c', import.meta.url));
 const pluginSource = fileURLToPath(new URL('./probe_plugin.c', import.meta.url));
@@ -21,7 +22,8 @@ export async function compileWorkload(root) {
       pluginSource, '-o', file,
     ]);
     const digest = sha256(await readFile(file));
-    variants.push({ file, name, digest });
+    const bytes = await readFile(file);
+    variants.push({ file, name, digest, image: readElf(bytes) });
   }
   const catalog = join(root, 'catalog.json');
   await writeFile(catalog, JSON.stringify({

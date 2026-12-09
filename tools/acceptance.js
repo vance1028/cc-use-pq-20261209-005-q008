@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { encodeCapture } from '../src/capture/reader.js';
 import { compileWorkload, insertLoss, recordWorkload } from '../tests/fixtures/native-workload.js';
 
 const root = await mkdtemp(join(tmpdir(), 'lensline-acceptance-'));
@@ -65,7 +66,69 @@ try {
   ], { encoding: 'utf8' });
   assert.equal(rejected.status, 1);
   assert.equal(JSON.parse(rejected.stderr).code, 'TRUNCATED');
-  assert.deepEqual(cli('list').sessions, [goodA, goodB, gap]);
+
+  // Local-counter instrumentation: a call enters on one core/domain and exits
+  // on another. The operator must tell a real regression apart from a delta
+  // the field clock uncertainty can still explain.
+  const counterBase = 'a1'.repeat(16);
+  const counterLoud = 'a2'.repeat(16);
+  const counterQuiet = 'a3'.repeat(16);
+  const counterGap = 'a4'.repeat(16);
+  const counterBias = 0x700000000000n;
+  const collectOff = workload.variants[0].image.symbols.find(symbol => symbol.name === 'collect_mean').start;
+  function counterEvents(session, variantIndex, exitTick, domainTwoRange) {
+    const digest = workload.variants[variantIndex].digest;
+    const domainTwo = {
+      kind: 'calibration', time: 0n, lane: 0, domain: 2, calibration: 2,
+      fromTick: 0n, toTick: BigInt(domainTwoRange ?? 1_000_000),
+      numNs: 1n, denTicks: 1n, errorNs: 5n,
+    };
+    return [
+      {
+        kind: 'calibration', time: 0n, lane: 0, domain: 1, calibration: 1,
+        fromTick: 0n, toTick: 1_000_000n, numNs: 1n, denTicks: 1n, errorNs: 5n,
+      },
+      domainTwo,
+      { kind: 'map', time: 10n, lane: 0, instance: 1, domain: 1, artifact: digest, bias: counterBias },
+      { kind: 'enter', time: 100n, lane: 1, call: 10, domain: 1, pc: counterBias + collectOff },
+      { kind: 'exit', time: BigInt(exitTick), lane: 1, call: 10, domain: 2 },
+      { kind: 'unmap', time: 300n, lane: 0, instance: 1, domain: 1 },
+    ];
+  }
+  const writeCounter = (session, variantIndex, exitTick, domainTwoRange) => {
+    const path = join(root, session + '.ctrc');
+    return writeFile(path, encodeCapture(
+      session, counterEvents(session, variantIndex, exitTick, domainTwoRange), 2,
+    )).then(() => path);
+  };
+  const basePath = await writeCounter(counterBase, 0, 200);
+  const loudPath = await writeCounter(counterLoud, 1, 260);
+  const quietPath = await writeCounter(counterQuiet, 1, 205);
+  const gapPath = await writeCounter(counterGap, 0, 200, 150);
+  const counterIntake = path => ['--capture', path, '--catalog', workload.catalog, '--workload', 'counter-workload-v1'];
+  const baseReceipt = cli('ingest', ...counterIntake(basePath));
+  cli('ingest', ...counterIntake(loudPath));
+  cli('ingest', ...counterIntake(quietPath));
+  const gapReceipt = cli('ingest', ...counterIntake(gapPath));
+  assert.equal(baseReceipt.coverage.state, 'complete');
+  assert.equal(gapReceipt.coverage.state, 'qualified');
+  const gapCall = cli('read', '--session', counterGap, '--view', 'calls').items[0];
+  assert.equal(gapCall.timing.status, 'untimed');
+
+  const loudCompare = cli('compare', '--baseline', counterBase, '--candidate', counterLoud);
+  const quietCompare = cli('compare', '--baseline', counterBase, '--candidate', counterQuiet);
+  const loudGroup = loudCompare.groups.find(group => group.symbol === 'collect_mean');
+  const quietGroup = quietCompare.groups.find(group => group.symbol === 'collect_mean');
+  // Baseline elapsed 100 ticks; loud adds 60 (> the +/-10 combined bound),
+  // quiet adds only 5 (inside the bound).
+  assert.equal(loudGroup.inclusive.confidence, 'confirmed-slower');
+  assert.equal(quietGroup.inclusive.confidence, 'within-clock-uncertainty');
+  const gapCompare = cli('compare', '--baseline', counterBase, '--candidate', counterGap);
+  assert.equal(gapCompare.groups[0].status, 'evidence-limited');
+  assert.deepEqual(
+    cli('list').sessions,
+    [goodA, goodB, gap, counterGap, counterBase, counterQuiet, counterLoud].sort(),
+  );
 
   process.stdout.write(JSON.stringify({
     versions: workload.variants.map(variant => variant.digest),
@@ -77,6 +140,10 @@ try {
     suppressedComparisons: qualifiedComparison.groups.length,
     retryDigestMatched: retry.digest === first.digest,
     truncatedRejected: JSON.parse(rejected.stderr).code,
+    counterClock: loudCompare.clock,
+    counterConfirmedDelta: loudGroup.inclusive.confidence,
+    counterExplainedDelta: quietGroup.inclusive.confidence,
+    counterGapState: gapReceipt.coverage.state,
   }) + '\n');
 } finally {
   await rm(root, { recursive: true, force: true });
